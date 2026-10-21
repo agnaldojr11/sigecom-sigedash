@@ -79,19 +79,38 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 Log "=== SigeDash - Instalacao do Cloudflare Tunnel ==="
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 
-# Para e remove servico existente
+# Para e remove o servico existente DE VERDADE. Reinstalacao era o caso que mais falhava: o servico
+# antigo (de outro tunnel, ou instalado pelo comando do painel em outra pasta, onde o 'service
+# uninstall' daqui nem roda) ficava no lugar, o 'service install' novo nao acontecia e o script via
+# o servico ANTIGO "Running" e dava sucesso - conectado a um tunnel apagado.
 $svc = Get-Service $SVC_NAME -ErrorAction SilentlyContinue
 if ($svc) {
-    Log "Servico $SVC_NAME encontrado - removendo versao anterior..."
-    Stop-Service $SVC_NAME -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 2
-    # Continue evita que stderr do cloudflared.exe vire excecao com ErrorActionPreference=Stop
+    Log "Servico $SVC_NAME encontrado - removendo a instalacao anterior..."
     $prevEAP = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    & $CLOUDFLARED service uninstall 2>&1 | Out-Null
+    Stop-Service $SVC_NAME -Force -ErrorAction SilentlyContinue
+    Get-Process -Name "cloudflared" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    # Exe que o servico antigo usava (pode estar em C:\Program Files (x86)\cloudflared etc.)
+    $ipAntigo = "" + (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\$SVC_NAME" -ErrorAction SilentlyContinue).ImagePath
+    $exeAntigo = $null
+    if ($ipAntigo -match '^\s*"([^"]+\.exe)"') { $exeAntigo = $Matches[1] } elseif ($ipAntigo -match '^\s*(\S+\.exe)') { $exeAntigo = $Matches[1] }
+    foreach ($exe in @($exeAntigo, $CLOUDFLARED) | Where-Object { $_ } | Select-Object -Unique) {
+        if (Test-Path -LiteralPath $exe) { & $exe service uninstall 2>&1 | Out-Null }
+    }
+    if (Get-Service $SVC_NAME -ErrorAction SilentlyContinue) { & sc.exe delete $SVC_NAME 2>&1 | Out-Null }
+    for ($i = 0; $i -lt 15 -and (Get-Service $SVC_NAME -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 1 }
     $ErrorActionPreference = $prevEAP
-    Log "Servico removido."
+    if (Get-Service $SVC_NAME -ErrorAction SilentlyContinue) {
+        Log "ERRO: o servico $SVC_NAME antigo nao saiu ('marcado para exclusao')."
+        Log "Feche a janela Servicos (services.msc) e o Gerenciador de Tarefas, ou reinicie o servidor, e rode de novo."
+        exit 1
+    }
+    Log "Servico anterior removido."
 }
+# Token antigo gravado pelo cloudflared (versoes novas leem o token deste arquivo, nao do servico).
+# Se ficasse, o servico novo podia subir com o token do tunnel antigo.
+$TOKEN_FILE = "C:\ProgramData\cloudflared\token"
+try { if (Test-Path -LiteralPath $TOKEN_FILE) { [System.IO.File]::Delete($TOKEN_FILE); Log "Token antigo do cloudflared removido." } } catch { Log "AVISO: nao consegui apagar $TOKEN_FILE ($_)." }
 
 # Remove a chave de EventLog remanescente de instalacao anterior. Sem isso, o 'service install'
 # falha com "Cannot install event logger ... registry key already exists" e o servico nao sobe
@@ -171,6 +190,34 @@ if (-not $svc) {
     exit 1
 }
 
+# Garante que o servico usa o TOKEN NOVO, seja qual for o formato que esta versao do cloudflared
+# gravou: token inline (--token X) ou arquivo (--token-file C:\ProgramData\cloudflared\token).
+$regSvcT = "HKLM:\SYSTEM\CurrentControlSet\Services\$SVC_NAME"
+$prevEAPt = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+try {
+    $ipT = "" + (Get-ItemProperty -Path $regSvcT -Name ImagePath -ErrorAction Stop).ImagePath
+    if ($ipT -match '--token-file[ =]+"?([^"]+?)"?(\s|$)') {
+        $arqT = $Matches[1]
+        $atual = ""
+        try { $atual = ([System.IO.File]::ReadAllText($arqT)).Trim() } catch {}
+        if ($atual -ne $TunnelToken.Trim()) {
+            New-Item -ItemType Directory -Path (Split-Path $arqT) -Force | Out-Null
+            [System.IO.File]::WriteAllText($arqT, $TunnelToken.Trim(), (New-Object System.Text.UTF8Encoding $false))
+            Log "Arquivo de token do cloudflared corrigido para o tunnel novo."
+        }
+        # Arquivo com o segredo: so Administradores e SYSTEM.
+        & icacls $arqT /inheritance:r /grant:r "*S-1-5-32-544:F" "*S-1-5-18:F" 2>&1 | Out-Null
+    } elseif ($ipT -match '--token[ =]+(\S+)') {
+        if ($Matches[1].Trim('"') -ne $TunnelToken.Trim()) {
+            Set-ItemProperty -Path $regSvcT -Name ImagePath -Value ($ipT -replace '--token[ =]+\S+', ("--token " + $TunnelToken.Trim()))
+            Log "Token do servico cloudflared corrigido para o tunnel novo."
+        }
+    } else {
+        Log "AVISO: formato do servico cloudflared nao reconhecido - token nao conferido."
+    }
+} catch { Log "AVISO: nao consegui conferir o token do servico cloudflared ($_)." }
+$ErrorActionPreference = $prevEAPt
+
 # Forca o transporte do tunnel (HTTP/2 em TCP 443 por padrao) ANTES de iniciar o servico.
 # Muitos firewalls de cliente bloqueiam/limitam o QUIC (UDP 7844), causando tunnel "Degraded"
 # (nem todas as 4 conexoes sobem) ou Error 1033 (nenhuma sobe). Injetamos "--protocol http2"
@@ -205,6 +252,30 @@ if ($svc.Status -ne "Running") {
     Log "AVISO: servico nao esta em Running. Verifique o Event Viewer -> Logs do Windows -> Aplicativo"
     Log "Erro comum: token invalido ou expirado. Gere um novo token no painel Cloudflare."
     exit 1
+}
+
+# "Running" nao basta: confirma que o conector CONECTOU ao Cloudflare pelo endpoint local /ready do
+# cloudflared (200 = conectado, 503 = nao conectou). Funciona tambem com token colado manualmente.
+$ready = $null
+for ($k = 0; $k -lt 24 -and $ready -ne 200; $k++) {   # ate ~2 min
+    foreach ($porta in 20241..20245) {
+        try {
+            $rr = Invoke-WebRequest "http://127.0.0.1:$porta/ready" -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
+            $ready = [int]$rr.StatusCode; break
+        } catch {
+            if ($_.Exception.Response) { $ready = [int]$_.Exception.Response.StatusCode; break }
+        }
+    }
+    if ($ready -ne 200) { Start-Sleep -Seconds 5 }
+}
+if ($ready -eq 200) {
+    Log "Conector conectado ao Cloudflare (/ready = 200)."
+} elseif ($ready -eq 503) {
+    Log "ERRO: o servico cloudflared esta rodando mas NAO conectou ao Cloudflare (/ready = 503)."
+    Log "Causas: firewall bloqueando a SAIDA TCP 7844 (region1/region2.v2.argotunnel.com) ou token de um tunnel apagado/errado."
+    exit 3
+} else {
+    Log "AVISO: nao consegui consultar o estado local do conector (/ready) - a conexao sera conferida pelo instalador."
 }
 
 # Configura startup automatico
