@@ -271,110 +271,134 @@ function VerificarClienteCloudflare($nomeCliente, $scriptDir) {
     return $r
 }
 
+# Chamada a API do Cloudflare com 3 tentativas (rede instavel) e a mensagem de erro REAL do
+# Cloudflare (errors[].message). Antes o erro virava um "AVISO" generico e a instalacao terminava
+# "com sucesso" sem tunnel. Lanca excecao com a causa se as 3 falharem.
+function CfApi($metodo, $url, $headers, $corpo) {
+    $ultimo = ""
+    for ($t = 1; $t -le 3; $t++) {
+        try {
+            if ($corpo) { return Invoke-RestMethod $url -Method $metodo -Headers $headers -Body $corpo -TimeoutSec 30 }
+            return Invoke-RestMethod $url -Method $metodo -Headers $headers -TimeoutSec 30
+        } catch {
+            $erroReq = $_
+            $ultimo = $erroReq.Exception.Message
+            $det = "" + $erroReq.ErrorDetails.Message
+            if (-not $det) {
+                # PowerShell 5.1: o corpo do erro (com a mensagem do Cloudflare) fica no stream da resposta.
+                try {
+                    $st = $erroReq.Exception.Response.GetResponseStream()
+                    if ($st.CanSeek) { $st.Position = 0 }
+                    $det = (New-Object System.IO.StreamReader($st)).ReadToEnd()
+                } catch {}
+            }
+            if ($det) {
+                try {
+                    $j = $det | ConvertFrom-Json
+                    $m = (@($j.errors) | ForEach-Object { "$($_.code): $($_.message)" }) -join "; "
+                    if ($m) { $ultimo = "$ultimo - Cloudflare: $m" }
+                } catch { $ultimo = "$ultimo - $det" }
+            }
+            $cod = 0; try { $cod = [int]$erroReq.Exception.Response.StatusCode } catch {}
+            # 4xx (exceto 429) e erro de configuracao/permissao: repetir nao adianta.
+            if ($cod -ge 400 -and $cod -lt 500 -and $cod -ne 429) { break }
+            if ($t -lt 3) { Start-Sleep -Seconds (3 * $t) }
+        }
+    }
+    throw $ultimo
+}
+
+$script:ErroTunnel = ""
 function CriarTunnelCloudflare($nomeCliente, $scriptDir) {
     $cfConfig = Join-Path $scriptDir "cf.json"
-    if (-not (Test-Path $cfConfig)) {
-        Log "cf.json nao encontrado - tunnel sera configurado manualmente."
+    if (-not (Test-Path -LiteralPath $cfConfig)) {
+        $script:ErroTunnel = "o pacote nao tem o cf.json (configuracao da API do Cloudflare)"
         return $null
     }
-    $cf      = Get-Content $cfConfig | ConvertFrom-Json
+    $cf      = Get-Content -LiteralPath $cfConfig -Raw | ConvertFrom-Json
     $headers = @{ "Authorization" = "Bearer $($cf.apiToken)"; "Content-Type" = "application/json" }
+    $api     = "https://api.cloudflare.com/client/v4"
 
     # Slug: "5 Estrelas Comercial" -> "5estrelas"
     $slug = ($nomeCliente -replace '[^a-zA-Z0-9]', '').ToLower()
     if ($slug.Length -gt 20) { $slug = $slug.Substring(0, 20) }
+    if ($slug.Length -lt 2) {
+        $script:ErroTunnel = "o nome do cliente '$nomeCliente' nao gera um endereco valido (use letras/numeros sem acento no nome)"
+        return $null
+    }
     $tunnelName = "sigedash-$slug"
     $hostname   = "$slug.$($cf.dominio)"
+    $etapa      = ""
 
-    # 1) Idempotente: se ja existe um tunnel com esse nome, REUTILIZA (reinstalacao = mesma URL, sem
-    #    duplicar). So cria um novo quando nao existe.
-    $tunnelId = $null
-    $reused   = $false
     try {
-        $rt = Invoke-RestMethod `
-            "https://api.cloudflare.com/client/v4/accounts/$($cf.accountId)/cfd_tunnel?name=$tunnelName&is_deleted=false" `
-            -Headers $headers -Method GET
+        # 1) Idempotente: se ja existe um tunnel com esse nome, REUTILIZA (reinstalacao = mesma URL,
+        #    sem duplicar). So cria um novo quando nao existe.
+        $etapa = "consultar tuneis existentes"
+        $tunnelId = $null
+        $reused   = $false
+        $rt = CfApi GET "$api/accounts/$($cf.accountId)/cfd_tunnel?name=$tunnelName&is_deleted=false" $headers $null
         if ($rt.result -and @($rt.result).Count -gt 0) {
-            $tunnelId = $rt.result[0].id
+            $tunnelId = @($rt.result)[0].id
             $reused   = $true
             Log "Tunnel '$tunnelName' ja existe ($tunnelId) - REUTILIZANDO (reinstalacao, mesma URL)."
         }
-    } catch { Log "AVISO: nao foi possivel consultar tuneis existentes: $_" }
 
-    if (-not $tunnelId) {
-        Log "Criando tunnel Cloudflare: $tunnelName ..."
-        # Cria o tunnel (segredo via CSPRNG, nao Get-Random)
-        $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-        $secretBytes = New-Object byte[] 32; $rng.GetBytes($secretBytes)
-        $body = @{
-            name          = $tunnelName
-            tunnel_secret = [Convert]::ToBase64String($secretBytes)
-        } | ConvertTo-Json
-        try {
-            $resp     = Invoke-RestMethod `
-                "https://api.cloudflare.com/client/v4/accounts/$($cf.accountId)/cfd_tunnel" `
-                -Method POST -Headers $headers -Body $body
+        if (-not $tunnelId) {
+            $etapa = "criar o tunnel '$tunnelName'"
+            Log "Criando tunnel Cloudflare: $tunnelName ..."
+            # Segredo via CSPRNG (nao Get-Random). config_src=cloudflare: configuracao gerenciada pela
+            # API (ingress abaixo), igual a um tunnel criado no painel.
+            $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+            $secretBytes = New-Object byte[] 32; $rng.GetBytes($secretBytes)
+            $body = @{
+                name          = $tunnelName
+                tunnel_secret = [Convert]::ToBase64String($secretBytes)
+                config_src    = "cloudflare"
+            } | ConvertTo-Json
+            $resp     = CfApi POST "$api/accounts/$($cf.accountId)/cfd_tunnel" $headers $body
             $tunnelId = $resp.result.id
+            if (-not $tunnelId) { throw "o Cloudflare nao devolveu o id do tunnel" }
             Log "Tunnel criado: $tunnelId"
-        } catch {
-            Log "AVISO: erro ao criar tunnel Cloudflare: $_"
-            return $null
         }
-    }
 
-    # 2) Configura ingress (hostname -> localhost:5000). Idempotente: PUT reaplica sempre.
-    $ingressBody = @{
-        config = @{
-            ingress = @(
-                @{ hostname = $hostname; service = "http://localhost:5000" },
-                @{ service  = "http_status:404" }
-            )
-        }
-    } | ConvertTo-Json -Depth 6
-    try {
-        Invoke-RestMethod `
-            "https://api.cloudflare.com/client/v4/accounts/$($cf.accountId)/cfd_tunnel/$tunnelId/configurations" `
-            -Method PUT -Headers $headers -Body $ingressBody | Out-Null
+        # 2) Ingress (hostname -> localhost:5000). Idempotente: PUT reaplica sempre. OBRIGATORIO:
+        #    sem ele o tunnel conecta mas o endereco responde 404.
+        $etapa = "configurar o roteamento (ingress) do tunnel"
+        $ingressBody = @{
+            config = @{
+                ingress = @(
+                    @{ hostname = $hostname; service = "http://localhost:5000" },
+                    @{ service  = "http_status:404" }
+                )
+            }
+        } | ConvertTo-Json -Depth 6
+        CfApi PUT "$api/accounts/$($cf.accountId)/cfd_tunnel/$tunnelId/configurations" $headers $ingressBody | Out-Null
         Log "Ingress configurado: $hostname -> localhost:5000"
-    } catch {
-        Log "AVISO: erro ao configurar ingress: $_"
-    }
 
-    # 3) DNS CNAME (upsert): atualiza se ja existir apontando para o tunnel, senao cria.
-    $dnsContent = "$tunnelId.cfargotunnel.com"
-    $dnsBody = @{ type = "CNAME"; name = $slug; content = $dnsContent; proxied = $true; ttl = 1 } | ConvertTo-Json
-    $dnsId = $null
-    try {
-        $rd = Invoke-RestMethod `
-            "https://api.cloudflare.com/client/v4/zones/$($cf.zoneId)/dns_records?name=$hostname" `
-            -Headers $headers -Method GET
-        if ($rd.result -and @($rd.result).Count -gt 0) { $dnsId = $rd.result[0].id }
-    } catch { Log "AVISO: nao foi possivel consultar DNS existente: $_" }
-    try {
+        # 3) DNS CNAME (upsert). OBRIGATORIO: sem ele o celular mostra "nao e possivel acessar o site".
+        $etapa = "criar o DNS $hostname"
+        $dnsContent = "$tunnelId.cfargotunnel.com"
+        $dnsBody = @{ type = "CNAME"; name = $hostname; content = $dnsContent; proxied = $true; ttl = 1 } | ConvertTo-Json
+        $rd = CfApi GET "$api/zones/$($cf.zoneId)/dns_records?name=$hostname" $headers $null
+        $dnsId = $null
+        if ($rd.result -and @($rd.result).Count -gt 0) { $dnsId = @($rd.result)[0].id }
         if ($dnsId) {
-            Invoke-RestMethod `
-                "https://api.cloudflare.com/client/v4/zones/$($cf.zoneId)/dns_records/$dnsId" `
-                -Method PUT -Headers $headers -Body $dnsBody | Out-Null
+            CfApi PUT "$api/zones/$($cf.zoneId)/dns_records/$dnsId" $headers $dnsBody | Out-Null
             Log "DNS atualizado: https://$hostname -> $dnsContent"
         } else {
-            Invoke-RestMethod `
-                "https://api.cloudflare.com/client/v4/zones/$($cf.zoneId)/dns_records" `
-                -Method POST -Headers $headers -Body $dnsBody | Out-Null
+            CfApi POST "$api/zones/$($cf.zoneId)/dns_records" $headers $dnsBody | Out-Null
             Log "DNS criado: https://$hostname"
         }
-    } catch {
-        Log "AVISO: erro ao configurar DNS: $_"
-    }
 
-    # 4) Obtem o token do tunnel (funciona tanto para tunnel novo quanto reutilizado)
-    try {
-        $tokenResp = Invoke-RestMethod `
-            "https://api.cloudflare.com/client/v4/accounts/$($cf.accountId)/cfd_tunnel/$tunnelId/token" `
-            -Headers $headers
+        # 4) Token do conector (funciona tanto para tunnel novo quanto reutilizado).
+        $etapa = "obter o token do tunnel"
+        $tokenResp = CfApi GET "$api/accounts/$($cf.accountId)/cfd_tunnel/$tunnelId/token" $headers $null
+        if (-not $tokenResp.result) { throw "o Cloudflare nao devolveu o token do tunnel" }
         Log "Token do tunnel obtido com sucesso."
-        return @{ Token = $tokenResp.result; Url = "https://$hostname"; Reused = $reused }
+        return @{ Token = $tokenResp.result; Url = "https://$hostname"; Reused = $reused; Id = $tunnelId; Cf = $cf; Headers = $headers }
     } catch {
-        Log "AVISO: erro ao obter token do tunnel: $_"
+        $script:ErroTunnel = "falhou ao $etapa : $($_.Exception.Message)"
+        Log "ERRO no Cloudflare ($etapa): $($_.Exception.Message)"
         return $null
     }
 }
@@ -642,37 +666,64 @@ Titulo "PASSO 4 - Cloudflare Tunnel"
 # ============================================================
 $TunnelUrl = ""
 
+# O acesso externo e o produto: sem tunnel o cliente nao abre o app pelo celular. Por isso
+# qualquer falha aqui e FATAL (antes era so "AVISO" e a instalacao terminava "com sucesso" sem
+# tunnel). Rodar o instalador de novo e seguro: reaproveita o mesmo tunnel/URL.
 if ([string]::IsNullOrWhiteSpace($TunnelToken)) {
-    Log "TunnelToken nao informado - tentando criar automaticamente via API Cloudflare..."
+    Log "TunnelToken nao informado - criando automaticamente via API Cloudflare..."
     $cfResult = CriarTunnelCloudflare $NomeCliente $SCRIPT_DIR
-    if ($cfResult) {
-        $TunnelToken = $cfResult.Token
-        $TunnelUrl   = $cfResult.Url
-        if ($cfResult.Reused) { Sucesso "Tunnel Cloudflare REUTILIZADO (mesma URL): $TunnelUrl" }
-        else { Sucesso "Tunnel Cloudflare criado: $TunnelUrl" }
+    if (-not $cfResult) {
+        Falha ("Nao consegui criar o acesso externo (tunnel) no Cloudflare: $($script:ErroTunnel). " +
+               "O backend e o agente ja estao instalados; depois de resolver, rode o instalador de novo (reaproveita tudo). " +
+               "Alternativa: crie o tunnel no painel do Cloudflare (com o Public Hostname -> http://localhost:5000) e cole o token no instalador.")
     }
+    $TunnelToken = $cfResult.Token
+    $TunnelUrl   = $cfResult.Url
+    if ($cfResult.Reused) { Sucesso "Tunnel Cloudflare REUTILIZADO (mesma URL): $TunnelUrl" }
+    else { Sucesso "Tunnel Cloudflare criado: $TunnelUrl" }
 }
 
-if (-not [string]::IsNullOrWhiteSpace($TunnelToken)) {
-    $scriptTunnel = Join-Path $SCRIPT_DIR "instalar-tunnel.ps1"
-    if (-not (Test-Path $scriptTunnel)) { Falha "instalar-tunnel.ps1 nao encontrado em $SCRIPT_DIR" }
-    try {
-        & $scriptTunnel -TunnelToken $TunnelToken
-        if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
-            Log "AVISO: instalar-tunnel.ps1 retornou codigo $LASTEXITCODE - o acesso externo pode nao funcionar."
-            Log "Veja C:\SigeDash\Tunnel\tunnel-install.log (o PASSO 6 confere o acesso externo)."
-        } else {
-            Sucesso "Cloudflare Tunnel instalado."
-        }
-    } catch {
-        Log "AVISO: erro no tunnel: $_"
-        Log "Instale manualmente com: instalar-tunnel.ps1 -TunnelToken <TOKEN>"
+$scriptTunnel = Join-Path $SCRIPT_DIR "instalar-tunnel.ps1"
+if (-not (Test-Path $scriptTunnel)) { Falha "instalar-tunnel.ps1 nao encontrado em $SCRIPT_DIR" }
+$codTunnel = 0
+try {
+    & $scriptTunnel -TunnelToken $TunnelToken
+    $codTunnel = $LASTEXITCODE
+} catch {
+    Log "ERRO no instalar-tunnel.ps1: $_"
+    $codTunnel = 1
+}
+if ($codTunnel -and $codTunnel -ne 0) {
+    $ultimas = ""
+    try { $ultimas = ((Get-Content -LiteralPath "C:\SigeDash\Tunnel\tunnel-install.log" -Tail 6 -ErrorAction Stop) -join " | ") } catch {}
+    Falha ("O conector do Cloudflare (servico cloudflared) nao foi instalado/iniciado (codigo $codTunnel). " +
+           "Ultimas linhas do log do tunnel: $ultimas. Log completo: C:\SigeDash\Tunnel\tunnel-install.log. " +
+           "Depois de resolver, rode o instalador de novo (reaproveita o mesmo tunnel/URL).")
+}
+Sucesso "Cloudflare Tunnel instalado."
+
+# Confirma no Cloudflare que o conector REALMENTE conectou (servico "Running" nao basta: ele roda
+# mesmo com o firewall bloqueando a TCP 7844). So no modo automatico (temos id + API).
+if ($cfResult -and $cfResult.Id) {
+    $stTunnel = ""
+    for ($k = 0; $k -lt 18; $k++) {   # ate ~90s
+        try {
+            $ti = CfApi GET "https://api.cloudflare.com/client/v4/accounts/$($cfResult.Cf.accountId)/cfd_tunnel/$($cfResult.Id)" $cfResult.Headers $null
+            $stTunnel = "" + $ti.result.status
+        } catch { $stTunnel = "" }
+        if ($stTunnel -eq "healthy") { break }
+        Start-Sleep -Seconds 5
     }
-} else {
-    Log "AVISO: tunnel nao configurado. Para instalar manualmente depois:"
-    Log "  1. Execute .\configurar-cf.ps1 na maquina de desenvolvimento"
-    Log "  2. Gere novo pacote com build-deploy.ps1"
-    Log "  OU informe -TunnelToken ao executar instalar-tudo.ps1"
+    if ($stTunnel -eq "healthy") {
+        Sucesso "Tunnel conectado ao Cloudflare (status healthy)."
+    } elseif ($stTunnel -eq "degraded") {
+        Log "AVISO: tunnel conectado mas DEGRADADO (nem todas as conexoes subiram) - confira a saida TCP 7844 do firewall."
+    } else {
+        Falha ("O servico cloudflared esta rodando mas o tunnel NAO conectou ao Cloudflare (status: '$stTunnel'). " +
+               "Causa comum: firewall/proxy bloqueando a SAIDA TCP 7844 para region1.v2.argotunnel.com / region2.v2.argotunnel.com " +
+               "(o TI do cliente precisa liberar).Veja tambem Visualizador de Eventos -> Aplicativo -> cloudflared. " +
+               "Depois de liberar, rode o instalador de novo (reaproveita o mesmo tunnel/URL).")
+    }
 }
 
 # ============================================================
