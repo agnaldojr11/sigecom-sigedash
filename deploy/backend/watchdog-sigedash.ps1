@@ -85,3 +85,10 @@ Garante "SigeDashAgente" | Out-Null
 
 # 5) Tunnel (acesso externo).
 Garante "cloudflared" | Out-Null
+
+# 6) SigeDash Central: se o pacote trouxe uma Central nova (mudou de endereco), o cliente se liga a
+# ela sozinho - em ate 5 min apos a atualizacao. So age quando a URL muda; em falha, tenta 1x/hora.
+$sync = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) "sincronizar-central.ps1"
+if ($ok -and (Test-Path -LiteralPath $sync)) {
+    try { & $sync -Auto | Out-Null } catch { L "AVISO: sincronizacao com a Central falhou: $_" }
+}

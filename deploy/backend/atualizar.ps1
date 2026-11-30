@@ -88,37 +88,14 @@ function GarantirTarefas() {
     SincronizarCentral
 }
 
-# Migracao da SigeDash Central: se a URL gravada no cliente (appsettings, bloco Central) for diferente
-# da URL do central.json do pacote, o cliente se REGISTRA de novo (idempotente por nome) e grava a
-# URL + chave novas. Assim a frota troca de hospedagem sozinha na atualizacao (ex.: Railway -> nova).
+# Migracao da SigeDash Central: se a URL do central.json do pacote mudou (ex.: Railway -> nova
+# hospedagem), o cliente se registra de novo e passa a usar a Central nova. A logica fica no
+# sincronizar-central.ps1 (o watchdog tambem chama, a cada 5 min).
 function SincronizarCentral() {
+    $sync = Join-Path $InstallDir "sincronizar-central.ps1"
+    if (-not (Test-Path -LiteralPath $sync)) { return }
     try {
-        $cj  = Join-Path $InstallDir "central.json"
-        $app = Join-Path $InstallDir "appsettings.Production.json"
-        $reg = Join-Path $InstallDir "registrar-central.ps1"
-        if (-not (Test-Path -LiteralPath $cj) -or -not (Test-Path -LiteralPath $app) -or -not (Test-Path -LiteralPath $reg)) { return }
-        $urlPacote = ("" + (Get-Content -LiteralPath $cj -Raw | ConvertFrom-Json).Url).TrimEnd('/')
-        if (-not $urlPacote) { return }
-        $j = Get-Content -LiteralPath $app -Raw | ConvertFrom-Json
-        $urlAtual = if ($j.Central -and $j.Central.Url) { ("" + $j.Central.Url).TrimEnd('/') } else { "" }
-        if ($urlAtual -eq $urlPacote) { return }
-
-        # Nome da empresa no backend (pode estar reiniciando logo apos a atualizacao).
-        $nome = $null
-        for ($i = 0; $i -lt 12 -and -not $nome; $i++) {
-            try {
-                $emp = @(Invoke-RestMethod "http://localhost:5000/auth/empresas" -TimeoutSec 10 | ForEach-Object { $_ })
-                if ($emp.Count -gt 0) { $nome = "" + $emp[0].nome }
-            } catch {}
-            if (-not $nome) { Start-Sleep -Seconds 5 }
-        }
-        if (-not $nome) { Log "AVISO: Central mudou de endereco, mas nao consegui ler a empresa no backend - tento de novo na proxima verificacao."; return }
-
-        Log "Central mudou de endereco ('$urlAtual' -> '$urlPacote') - registrando '$nome' na Central nova..."
-        & $reg -Nome $nome -BackendDir $InstallDir -ScriptDir $InstallDir
-        $j2 = Get-Content -LiteralPath $app -Raw | ConvertFrom-Json
-        if ($j2.Central -and ("" + $j2.Central.Url).TrimEnd('/') -eq $urlPacote) { Log "Registrado na Central nova." }
-        else { Log "AVISO: o registro na Central nova nao foi concluido - tento de novo na proxima verificacao." }
+        & powershell -NonInteractive -NoProfile -ExecutionPolicy Bypass -File $sync -Auto -BackendDir $InstallDir | Out-Null
     } catch { Log "AVISO: nao foi possivel sincronizar com a Central: $_" }
 }
 
