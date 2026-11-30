@@ -174,6 +174,8 @@ $SCRIPTS = @(
     "deploy\backend\watchdog-sigedash.ps1",
     "deploy\backend\instalar-watchdog.ps1",
     "deploy\backend\verificar-ambiente.ps1",
+    "deploy\backend\criar-tunnel.ps1",
+    "deploy\backend\Criar-Tunnel.cmd",
     "deploy\backend\diagnostico.ps1",
     "deploy\backend\desinstalar-tudo.ps1",
     "deploy\backend\habilitar-tls12.ps1",
