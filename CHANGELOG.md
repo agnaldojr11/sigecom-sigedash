@@ -4,11 +4,16 @@ Este arquivo registra o que entra em cada versão liberada para os clientes.
 Cada mudança é anotada em **"Não liberado"** assim que fica pronta. No fim da sprint, essa seção vira a versão da sprint.
 O processo está descrito em [`docs/PROCESSO-RELEASE.md`](docs/PROCESSO-RELEASE.md).
 
-## [Não liberado] — Sprint 1 (versão 1.1.0)
+## [Não liberado] — Sprint 2 (versão 1.2.0)
 
-Instalador disponível antes, como **pré-release v1.0.54**, só para clientes novos. A frota não recebe.
+_Nada ainda._
+
+---
+
+## [1.1.0] — 2026‑11‑30 — Sprint 1
 
 ### Novo
+- **SigeDash Central em novo endereço: `https://central.sigedash.com.br`** (saída do Railway após o incidente de segurança dele). Depois de atualizar, cada cliente se liga sozinho à Central nova em até 5 minutos.
 - **Pré-verificação do servidor (PASSO 0).** Antes de alterar qualquer coisa, o instalador confere tudo o que já derrubou instalações em campo e, se houver bloqueio, **não começa** e diz o que resolver. Também pode ser rodada sozinha antes de ir ao cliente: `verificar-ambiente.ps1`. O que ela confere:
   - administrador, Windows 64 bits e versão, PowerShell, **.NET 4.8**, disco e reinício pendente;
   - pacote completo e não corrompido;
@@ -21,7 +26,8 @@ Instalador disponível antes, como **pré-release v1.0.54**, só para clientes n
   - Correções seguras automáticas: desbloqueia os arquivos baixados, inicia o Firebird parado e liga o TLS 1.2 (pede reinício).
 - **Relatório de instalação na Central (aba Instalações).** Toda instalação (sucesso, avisos, falha ou bloqueada) e todo `diagnostico.ps1` mandam à Central a etapa onde parou, o motivo, a pré-verificação e o log com senhas, chaves e tokens mascarados. O suporte vê sem acessar o servidor. Os relatórios são guardados por 180 dias.
 
-- **Troca de hospedagem da Central sem tocar nos clientes.** Na atualização, se a URL da Central gravada no cliente for diferente da do pacote, o cliente se registra de novo e passa a usar a Central nova. Usado na saída do Railway para `central.sigedash.com.br`.
+- **Troca de hospedagem da Central sem tocar nos clientes.** Se a URL da Central do pacote mudar, o watchdog (a cada 5 min) registra o cliente de novo e passa a usar a Central nova; em falha, tenta 1x por hora.
+- **Liberar versões na Central é só para administradores** (auditado).
 - **`criar-tunnel.ps1` / `Criar-Tunnel.cmd`:** cria ou recupera o acesso externo num servidor já instalado, sem usar o painel do Cloudflare.
 
 ### Corrigido
@@ -31,6 +37,7 @@ Instalador disponível antes, como **pré-release v1.0.54**, só para clientes n
 - **Detecção do nome/CNPJ** acha o `isql` do Firebird em qualquer versão ou pasta (antes, só 2.5/3.0 nos caminhos padrão).
 - `configurar-cliente.ps1` sem `exit 0` (risco de falso "falhou com código N").
 - `REQUISITOS-SERVIDOR.txt` dizia para liberar só a TCP 443. O túnel usa a **TCP 7844**.
+- **Túnel não ficava pronto e a instalação dizia "concluída".** Erros do Cloudflare agora param a instalação com a mensagem real. Na reinstalação, o conector antigo (inclusive o instalado pelo painel do Cloudflare) é removido de verdade e o token novo é conferido. A instalação só conclui quando o conector confirma que conectou.
 
 ---
 
