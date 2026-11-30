@@ -21,6 +21,9 @@ Instalador disponível antes, como **pré-release v1.0.54**, só para clientes n
   - Correções seguras automáticas: desbloqueia os arquivos baixados, inicia o Firebird parado e liga o TLS 1.2 (pede reinício).
 - **Relatório de instalação na Central (aba Instalações).** Toda instalação (sucesso, avisos, falha ou bloqueada) e todo `diagnostico.ps1` mandam à Central a etapa onde parou, o motivo, a pré-verificação e o log com senhas, chaves e tokens mascarados. O suporte vê sem acessar o servidor. Os relatórios são guardados por 180 dias.
 
+- **Troca de hospedagem da Central sem tocar nos clientes.** Na atualização, se a URL da Central gravada no cliente for diferente da do pacote, o cliente se registra de novo e passa a usar a Central nova. Usado na saída do Railway para `central.sigedash.com.br`.
+- **`criar-tunnel.ps1` / `Criar-Tunnel.cmd`:** cria ou recupera o acesso externo num servidor já instalado, sem usar o painel do Cloudflare.
+
 ### Corrigido
 - **Segunda tentativa falhava com "outro erro".** Restos de um PostgreSQL que falhou no meio (binários sem banco) eram tratados como "PostgreSQL já instalado". Agora são limpos automaticamente.
 - **Download do PostgreSQL (~370 MB):** 3 tentativas, BITS (retoma quedas), proxy com autenticação do Windows e cache em `C:\SigeDash\cache`. Também é possível instalar sem internet, colocando o `.exe` na pasta do instalador. O instalador do PostgreSQL agora tem limite de 30 min (antes podia travar para sempre).
